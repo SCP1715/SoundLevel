@@ -1,0 +1,8 @@
+/архив/
+/native/build-ninja/
+/native/build/
+/native/dist/
+/native/CMakeFiles/
+/native/CMakeCache.txt
+*.user
+.DS_Store
