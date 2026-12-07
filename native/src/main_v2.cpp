@@ -1267,7 +1267,7 @@ LRESULT CALLBACK AboutWindowProcedure(HWND window, UINT message,
     switch (message) {
     case WM_CREATE: {
         HWND description = CreateChild(window, 0, L"STATIC",
-            L"SoundLevel 1.0.1\n\nОткрытая библиотека SpeexDSP обрабатывает микрофон и звук звонка.\nVoicemeeter Banana от VB-Audio предоставляет виртуальные устройства и распространяется как donationware.",
+            L"SoundLevel 1.1.0\n\nОткрытая библиотека SpeexDSP обрабатывает микрофон и звук звонка.\nVoicemeeter Banana от VB-Audio предоставляет виртуальные устройства и распространяется как donationware.",
             SS_LEFT, 0);
         HWND buttons[] = {
             CreateChild(window, 0, L"BUTTON", L"Поддержать SoundLevel",

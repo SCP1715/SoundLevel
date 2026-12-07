@@ -2,7 +2,7 @@
 !include "x64.nsh"
 
 !define APP_NAME "SoundLevel"
-!define APP_VERSION "1.0.1"
+!define APP_VERSION "1.1.0"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\SoundLevel"
 
 Name "${APP_NAME}"
@@ -13,7 +13,7 @@ SetCompressor /SOLID zlib
 ShowInstDetails show
 ShowUninstDetails show
 
-VIProductVersion "1.0.1.0"
+VIProductVersion "1.1.0.0"
 VIAddVersionKey "ProductName" "SoundLevel"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey "FileVersion" "${APP_VERSION}"
