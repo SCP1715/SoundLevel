@@ -572,6 +572,50 @@ struct AudioBridge::Impl {
         }
         SetStatus(workingStatus);
 
+        const auto processSamples = [&](const float* samples, size_t frames,
+                                        bool denoiseNow) {
+            std::vector<float> processed(frames * 2);
+            if (denoiseNow) {
+                std::array<int16_t, kDenoiseFrame> channel[2]{};
+                for (size_t frame = 0; frame < kDenoiseFrame; ++frame) {
+                    for (size_t ch = 0; ch < 2; ++ch) {
+                        channel[ch][frame] = static_cast<int16_t>(
+                            std::clamp(std::lrint(samples[frame * 2 + ch] * 32767.0f),
+                                       -32768l, 32767l));
+                    }
+                }
+                for (size_t ch = 0; ch < 2; ++ch) {
+                    speex_preprocess_run(preprocess[ch], channel[ch].data());
+                }
+                for (size_t frame = 0; frame < kDenoiseFrame; ++frame) {
+                    for (size_t ch = 0; ch < 2; ++ch) {
+                        processed[frame * 2 + ch] = channel[ch][frame] / 32768.0f;
+                    }
+                }
+            } else {
+                std::copy(samples, samples + frames * 2, processed.begin());
+            }
+
+            const float gain = GainFromPercent(gainPercent.load());
+            float peak = 0.0f;
+            for (float sample : processed) {
+                peak = std::max(peak, std::abs(sample * gain));
+            }
+            const float targetLimiterGain = peak > kLimiterCeiling ?
+                kLimiterCeiling / peak : 1.0f;
+            if (targetLimiterGain < limiterGain) {
+                limiterGain = targetLimiterGain;
+            } else {
+                limiterGain += (targetLimiterGain - limiterGain) * kLimiterRelease;
+            }
+            for (float& sample : processed) {
+                sample = std::clamp(sample * gain * limiterGain,
+                                    -kLimiterCeiling, kLimiterCeiling);
+            }
+            QueueOutput(processed.data(), frames, outputResampler,
+                        queueLimitFrames, outputQueue);
+        };
+
         while (running.load()) {
             HANDLE events[] = {stopEvent, captureEvent, renderEvent};
             const DWORD wait = WaitForMultipleObjects(3, events, FALSE, 1000);
@@ -619,50 +663,15 @@ struct AudioBridge::Impl {
 
                     pending.insert(pending.end(), samples, samples + sampleFrames * 2);
                     size_t offset = 0;
-                    while (pending.size() - offset >= kDenoiseFrame * 2) {
-                        std::array<int16_t, kDenoiseFrame> channel[2]{};
-                        const bool denoiseNow = denoise.load();
-                        for (size_t frame = 0; frame < kDenoiseFrame; ++frame) {
-                            for (size_t ch = 0; ch < 2; ++ch) {
-                                const float value = pending[offset + frame * 2 + ch];
-                                channel[ch][frame] = static_cast<int16_t>(
-                                    std::clamp(std::lrint(value * 32767.0f), -32768l, 32767l));
-                            }
+                    if (denoise.load()) {
+                        while (pending.size() - offset >= kDenoiseFrame * 2) {
+                            processSamples(pending.data() + offset, kDenoiseFrame, true);
+                            offset += kDenoiseFrame * 2;
                         }
-                        if (denoiseNow) {
-                            for (size_t ch = 0; ch < 2; ++ch) {
-                                speex_preprocess_run(preprocess[ch], channel[ch].data());
-                            }
-                        }
-
-                        std::array<float, kDenoiseFrame * 2> processed{};
-                        const float gain = GainFromPercent(gainPercent.load());
-                        float peak = 0.0f;
-                        for (const auto& samples : channel) {
-                            for (size_t frame = 0; frame < kDenoiseFrame; ++frame) {
-                                peak = std::max(peak,
-                                    std::abs(samples[frame] / 32768.0f * gain));
-                            }
-                        }
-                        const float targetLimiterGain = peak > kLimiterCeiling ?
-                            kLimiterCeiling / peak : 1.0f;
-                        if (targetLimiterGain < limiterGain) {
-                            limiterGain = targetLimiterGain;
-                        } else {
-                            limiterGain += (targetLimiterGain - limiterGain) *
-                                           kLimiterRelease;
-                        }
-                        for (size_t frame = 0; frame < kDenoiseFrame; ++frame) {
-                            for (size_t ch = 0; ch < 2; ++ch) {
-                                processed[frame * 2 + ch] =
-                                    std::clamp(channel[ch][frame] / 32768.0f *
-                                                   gain * limiterGain,
-                                               -kLimiterCeiling, kLimiterCeiling);
-                            }
-                        }
-                        QueueOutput(processed.data(), kDenoiseFrame, outputResampler,
-                                    queueLimitFrames, outputQueue);
-                        offset += kDenoiseFrame * 2;
+                    } else if (!pending.empty()) {
+                        const size_t pendingFrames = pending.size() / 2;
+                        processSamples(pending.data(), pendingFrames, false);
+                        offset = pending.size();
                     }
                     if (offset > 0) {
                         pending.erase(pending.begin(), pending.begin() +

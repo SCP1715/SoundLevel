@@ -31,6 +31,8 @@ constexpr UINT_PTR kRefreshTimer = 1;
 constexpr UINT kRefreshIntervalMs = 700;
 constexpr UINT_PTR kDeviceRefreshTimer = 2;
 constexpr UINT kDeviceRefreshIntervalMs = 2000;
+constexpr UINT_PTR kSettingsSaveTimer = 3;
+constexpr UINT kSettingsSaveDelayMs = 300;
 constexpr UINT kTrayCallbackMessage = WM_APP + 1;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kTrayOpenCommand = 301;
@@ -104,6 +106,7 @@ constexpr wchar_t kVoiceMeeterUrl[] = L"https://vb-audio.com/Voicemeeter/banana.
 constexpr wchar_t kVoiceMeeterLicenseUrl[] = L"https://vb-audio.com/Services/licensing.htm";
 constexpr wchar_t kSoundLevelDonateUrl[] = L"";
 constexpr wchar_t kSoundLevelGithubUrl[] = L"https://github.com/SCP1715/SoundLevel";
+constexpr wchar_t kSettingsRegistryPath[] = LR"(Software\SoundLevel)";
 
 struct AudioDevice {
     std::wstring id;
@@ -178,6 +181,103 @@ bool g_trayIconAdded = false;
 UINT g_taskbarCreatedMessage = 0;
 bool g_microphoneNoiseEnabled = false;
 bool g_speakerNoiseEnabled = false;
+std::wstring g_preferredMicrophoneId;
+std::wstring g_preferredSpeakerId;
+
+bool ReadDwordSetting(HKEY key, const wchar_t* name, DWORD* value) {
+    DWORD type = 0;
+    DWORD size = sizeof(*value);
+    return RegQueryValueExW(key, name, nullptr, &type,
+                            reinterpret_cast<BYTE*>(value), &size) == ERROR_SUCCESS &&
+           type == REG_DWORD && size == sizeof(*value);
+}
+
+bool ReadStringSetting(HKEY key, const wchar_t* name, std::wstring* value) {
+    DWORD type = 0;
+    DWORD size = 0;
+    if (RegQueryValueExW(key, name, nullptr, &type, nullptr, &size) != ERROR_SUCCESS ||
+        type != REG_SZ || size < sizeof(wchar_t) || size > 65536 ||
+        size % sizeof(wchar_t) != 0) {
+        return false;
+    }
+    std::vector<wchar_t> buffer(size / sizeof(wchar_t));
+    if (RegQueryValueExW(key, name, nullptr, &type,
+                         reinterpret_cast<BYTE*>(buffer.data()), &size) != ERROR_SUCCESS ||
+        type != REG_SZ || buffer.back() != L'\0') {
+        return false;
+    }
+    *value = buffer.data();
+    return true;
+}
+
+void LoadSettings() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsRegistryPath, 0,
+                      KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+        return;
+    }
+
+    DWORD value = 0;
+    if (ReadDwordSetting(key, L"MicrophoneVolume", &value)) {
+        g_microphonePercent = static_cast<int>(std::clamp(
+            value, static_cast<DWORD>(kMinimumVolume),
+            static_cast<DWORD>(kMaximumVolume)));
+    }
+    if (ReadDwordSetting(key, L"SpeakerVolume", &value)) {
+        g_speakerPercent = static_cast<int>(std::clamp(
+            value, static_cast<DWORD>(kMinimumVolume),
+            static_cast<DWORD>(kMaximumVolume)));
+    }
+    if (ReadDwordSetting(key, L"DarkTheme", &value)) {
+        g_darkTheme = value != 0;
+    }
+    if (ReadDwordSetting(key, L"MicrophoneNoiseSuppression", &value)) {
+        g_microphoneNoiseEnabled = value != 0;
+    }
+    if (ReadDwordSetting(key, L"SpeakerNoiseSuppression", &value)) {
+        g_speakerNoiseEnabled = value != 0;
+    }
+    ReadStringSetting(key, L"MicrophoneDeviceId", &g_preferredMicrophoneId);
+    ReadStringSetting(key, L"SpeakerDeviceId", &g_preferredSpeakerId);
+    RegCloseKey(key);
+}
+
+void SaveSettings() {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsRegistryPath, 0, nullptr,
+                        REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr,
+                        &key, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+
+    const auto writeDword = [key](const wchar_t* name, DWORD value) {
+        RegSetValueExW(key, name, 0, REG_DWORD,
+                       reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    };
+    const auto writeString = [key](const wchar_t* name, const std::wstring& value) {
+        const DWORD size = static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t));
+        RegSetValueExW(key, name, 0, REG_SZ,
+                       reinterpret_cast<const BYTE*>(value.c_str()), size);
+    };
+
+    writeDword(L"MicrophoneVolume", static_cast<DWORD>(g_microphonePercent));
+    writeDword(L"SpeakerVolume", static_cast<DWORD>(g_speakerPercent));
+    writeDword(L"DarkTheme", g_darkTheme ? 1 : 0);
+    writeDword(L"MicrophoneNoiseSuppression", g_microphoneNoiseEnabled ? 1 : 0);
+    writeDword(L"SpeakerNoiseSuppression", g_speakerNoiseEnabled ? 1 : 0);
+    writeString(L"MicrophoneDeviceId", g_preferredMicrophoneId);
+    writeString(L"SpeakerDeviceId", g_preferredSpeakerId);
+    RegCloseKey(key);
+}
+
+void ScheduleSettingsSave() {
+    if (g_window) {
+        KillTimer(g_window, kSettingsSaveTimer);
+        SetTimer(g_window, kSettingsSaveTimer, kSettingsSaveDelayMs, nullptr);
+    } else {
+        SaveSettings();
+    }
+}
 
 const ThemeColors& CurrentTheme() {
     return g_darkTheme ? kDarkTheme : kLightTheme;
@@ -1083,8 +1183,13 @@ void RefreshDevicePickers() {
 
     FillDevicePicker(g_microphonePicker, g_microphones);
     FillDevicePicker(g_speakerPicker, g_speakers);
-    SelectDeviceById(g_microphonePicker, g_microphones, previousMicrophone);
-    SelectDeviceById(g_speakerPicker, g_speakers, previousSpeaker);
+    if (!SelectDeviceById(g_microphonePicker, g_microphones,
+                          g_preferredMicrophoneId)) {
+        SelectDeviceById(g_microphonePicker, g_microphones, previousMicrophone);
+    }
+    if (!SelectDeviceById(g_speakerPicker, g_speakers, g_preferredSpeakerId)) {
+        SelectDeviceById(g_speakerPicker, g_speakers, previousSpeaker);
+    }
 
     const std::wstring currentMicrophone =
         GetComboDeviceId(g_microphonePicker, g_microphones);
@@ -1116,6 +1221,7 @@ void SetOneVolume(bool microphone, int percent) {
         SetWindowTextW(g_speakerValue, std::to_wstring(percent).c_str());
         g_updatingControls = false;
     }
+    ScheduleSettingsSave();
 }
 
 void CommitValueField(bool microphone) {
@@ -1339,6 +1445,8 @@ void ShowMainWindow(HWND window) {
 void ExitApplication(HWND window) {
     KillTimer(window, kRefreshTimer);
     KillTimer(window, kDeviceRefreshTimer);
+    KillTimer(window, kSettingsSaveTimer);
+    SaveSettings();
     RemoveTrayIcon(window);
     if (g_aboutWindow) {
         EnableWindow(window, TRUE);
@@ -1415,11 +1523,11 @@ void InitializeAudio() {
     g_speakers = EnumerateDevices(eRender, true);
     FillDevicePicker(g_microphonePicker, g_microphones);
     FillDevicePicker(g_speakerPicker, g_speakers);
+    SelectDeviceById(g_microphonePicker, g_microphones, g_preferredMicrophoneId);
+    SelectDeviceById(g_speakerPicker, g_speakers, g_preferredSpeakerId);
 
     EnableWindow(g_microphoneNoise, g_virtualEndpointsReady);
     EnableWindow(g_speakerNoise, g_virtualEndpointsReady);
-    g_microphoneNoiseEnabled = false;
-    g_speakerNoiseEnabled = false;
     SetWindowTextW(g_deviceNote,
         L"В звонке: микрофон — Voicemeeter Out B2 (AUX Output).\n"
         L"Вывод звонка — Voicemeeter Input (воспроизведение; иногда In 6).");
@@ -1439,7 +1547,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         g_window = window;
         CreateControls();
         LayoutControls(kDefaultClientWidth, kDefaultClientHeight);
-        SetVolumeControls(100, 100);
+        SetVolumeControls(g_microphonePercent, g_speakerPercent);
         const wchar_t* tooltip =
             L"SpeexDSP подавляет постоянный фон. Обработка добавляет небольшую задержку и может менять звучание.";
         AddTooltip(g_microphoneNoise, tooltip);
@@ -1496,6 +1604,14 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         const int notification = HIWORD(wParam);
         if ((id == kMicrophonePicker || id == kSpeakerPicker) &&
             notification == CBN_SELCHANGE) {
+            if (id == kMicrophonePicker) {
+                g_preferredMicrophoneId =
+                    GetComboDeviceId(g_microphonePicker, g_microphones);
+            } else {
+                g_preferredSpeakerId =
+                    GetComboDeviceId(g_speakerPicker, g_speakers);
+            }
+            ScheduleSettingsSave();
             RestartAudioBridges();
             return 0;
         }
@@ -1507,6 +1623,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
             case kThemeButton:
                 g_darkTheme = !g_darkTheme;
                 UpdateThemeBrushes();
+                ScheduleSettingsSave();
                 RedrawWindow(window, nullptr, nullptr,
                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
                 return 0;
@@ -1517,11 +1634,13 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
             case kMicrophoneNoise:
                 g_microphoneNoiseEnabled = !g_microphoneNoiseEnabled;
                 g_microphoneBridge.SetNoiseSuppression(g_microphoneNoiseEnabled);
+                ScheduleSettingsSave();
                 InvalidateRect(g_microphoneNoise, nullptr, TRUE);
                 return 0;
             case kSpeakerNoise:
                 g_speakerNoiseEnabled = !g_speakerNoiseEnabled;
                 g_speakerBridge.SetNoiseSuppression(g_speakerNoiseEnabled);
+                ScheduleSettingsSave();
                 InvalidateRect(g_speakerNoise, nullptr, TRUE);
                 return 0;
             default:
@@ -1620,6 +1739,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
             UpdateStatus();
             return 0;
         }
+        if (wParam == kSettingsSaveTimer) {
+            KillTimer(window, kSettingsSaveTimer);
+            SaveSettings();
+            return 0;
+        }
         break;
     case WM_CLOSE:
         if (g_trayIconAdded) {
@@ -1693,6 +1817,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine,
     }
 
     g_taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
+    LoadSettings();
     INITCOMMONCONTROLSEX commonControls{sizeof(INITCOMMONCONTROLSEX), ICC_BAR_CLASSES};
     InitCommonControlsEx(&commonControls);
     CreateUiResources();
