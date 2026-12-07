@@ -33,7 +33,10 @@ constexpr GUID kIeeeFloatSubtype = {
 
 constexpr unsigned long kInternalRate = 48000;
 constexpr size_t kDenoiseFrame = 480;
-constexpr size_t kQueueLimitFrames = 12000;
+constexpr REFERENCE_TIME kFallbackEventBufferDurations[] = {
+    100000, 200000, 500000, 1000000
+};
+constexpr unsigned long kLowLatencyPeriodMs = 5;
 constexpr float kLimiterCeiling = 0.95f;
 constexpr float kLimiterRelease = 0.08f;
 
@@ -70,6 +73,47 @@ struct AudioFormat {
     unsigned int bytesPerSample = 0;
     unsigned int blockAlign = 0;
 };
+
+HRESULT InitializeEventClient(IAudioClient* client,
+                              DWORD streamFlags,
+                              const WAVEFORMATEX* format) {
+    ComPtr<IAudioClient3> client3;
+    HRESULT result = client->QueryInterface(__uuidof(IAudioClient3),
+                                            reinterpret_cast<void**>(client3.put()));
+    if (SUCCEEDED(result)) {
+        UINT32 defaultPeriod = 0;
+        UINT32 fundamentalPeriod = 0;
+        UINT32 minimumPeriod = 0;
+        UINT32 maximumPeriod = 0;
+        result = client3->GetSharedModeEnginePeriod(format, &defaultPeriod,
+                                                   &fundamentalPeriod, &minimumPeriod,
+                                                   &maximumPeriod);
+        if (SUCCEEDED(result) && fundamentalPeriod > 0) {
+            const UINT32 targetFrames = static_cast<UINT32>(
+                (static_cast<UINT64>(format->nSamplesPerSec) * kLowLatencyPeriodMs +
+                 999) / 1000);
+            const UINT32 requestedFrames = std::max(minimumPeriod, targetFrames);
+            const UINT32 alignedFrames = ((requestedFrames + fundamentalPeriod - 1) /
+                                          fundamentalPeriod) * fundamentalPeriod;
+            const UINT32 periodFrames = alignedFrames <= maximumPeriod ?
+                alignedFrames : defaultPeriod;
+            result = client3->InitializeSharedAudioStream(streamFlags, periodFrames,
+                                                         format, nullptr);
+            if (SUCCEEDED(result)) {
+                return result;
+            }
+        }
+    }
+
+    for (const REFERENCE_TIME duration : kFallbackEventBufferDurations) {
+        result = client->Initialize(AUDCLNT_SHAREMODE_SHARED, streamFlags,
+                                    duration, 0, format, nullptr);
+        if (SUCCEEDED(result)) {
+            return result;
+        }
+    }
+    return result;
+}
 
 bool DescribeFormat(const WAVEFORMATEX* format, AudioFormat* result) {
     if (!format || !result || format->nChannels == 0 || format->nSamplesPerSec == 0 ||
@@ -300,6 +344,7 @@ struct AudioBridge::Impl {
     void QueueOutput(const float* samples,
                      size_t frames,
                      SpeexResamplerState* resampler,
+                     size_t queueLimitFrames,
                      std::deque<std::array<float, 2>>& outputQueue) {
         std::vector<float> converted;
         size_t produced = frames;
@@ -322,7 +367,7 @@ struct AudioBridge::Impl {
         for (size_t frame = 0; frame < produced; ++frame) {
             outputQueue.push_back({source[frame * 2], source[frame * 2 + 1]});
         }
-        while (outputQueue.size() > kQueueLimitFrames) {
+        while (outputQueue.size() > queueLimitFrames) {
             outputQueue.pop_front();
         }
     }
@@ -434,12 +479,11 @@ struct AudioBridge::Impl {
         if (loopback) {
             captureFlags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
         }
-        result = captureClient->Initialize(AUDCLNT_SHAREMODE_SHARED, captureFlags,
-                                           1000000, 0, captureMix, nullptr);
+        result = InitializeEventClient(captureClient.get(), captureFlags, captureMix);
         if (SUCCEEDED(result)) {
-            result = renderClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                                              AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                              1000000, 0, renderMix, nullptr);
+            result = InitializeEventClient(renderClient.get(),
+                                           AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                           renderMix);
         }
         if (SUCCEEDED(result)) {
             result = captureClient->SetEventHandle(captureEvent);
@@ -506,9 +550,27 @@ struct AudioBridge::Impl {
         std::vector<float> pending;
         pending.reserve(kDenoiseFrame * 8);
         std::deque<std::array<float, 2>> outputQueue;
+        const size_t queueLimitFrames = std::max<size_t>(renderFormat.rate / 50, 1);
+        UINT32 captureBufferFrames = 0;
         UINT32 renderBufferFrames = 0;
-        renderClient->GetBufferSize(&renderBufferFrames);
+        const HRESULT captureBufferResult = captureClient->GetBufferSize(&captureBufferFrames);
+        const HRESULT renderBufferResult = renderClient->GetBufferSize(&renderBufferFrames);
         float limiterGain = 1.0f;
+
+        std::wstring workingStatus = L"Поток работает.";
+        if (SUCCEEDED(captureBufferResult) && SUCCEEDED(renderBufferResult) &&
+            captureFormat.rate > 0 && renderFormat.rate > 0) {
+            const auto bufferDurationMs = [](UINT32 frames, unsigned int rate) {
+                return static_cast<unsigned int>(
+                    (static_cast<UINT64>(frames) * 1000 + rate - 1) / rate);
+            };
+            workingStatus = L"Поток работает (буферы WASAPI: " +
+                std::to_wstring(bufferDurationMs(captureBufferFrames,
+                                                 captureFormat.rate)) + L"/" +
+                std::to_wstring(bufferDurationMs(renderBufferFrames,
+                                                 renderFormat.rate)) + L" мс).";
+        }
+        SetStatus(workingStatus);
 
         while (running.load()) {
             HANDLE events[] = {stopEvent, captureEvent, renderEvent};
@@ -599,7 +661,7 @@ struct AudioBridge::Impl {
                             }
                         }
                         QueueOutput(processed.data(), kDenoiseFrame, outputResampler,
-                                    outputQueue);
+                                    queueLimitFrames, outputQueue);
                         offset += kDenoiseFrame * 2;
                     }
                     if (offset > 0) {
@@ -637,7 +699,7 @@ struct AudioBridge::Impl {
         }
 
         cleanup();
-        if (GetStatus() == L"Поток работает.") {
+        if (GetStatus().rfind(L"Поток работает", 0) == 0) {
             SetStatus(L"Поток остановлен.");
         }
     }
