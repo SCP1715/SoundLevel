@@ -53,10 +53,62 @@ function Test-LegacyApoRegistered {
     }
 }
 
-try {
-    if (Get-Process -Name 'SoundLevel' -ErrorAction SilentlyContinue) {
-        throw 'Закройте SoundLevel перед установкой новой версии.'
+function Stop-SoundLevel {
+    $running = @(Get-Process -Name 'SoundLevel' -ErrorAction SilentlyContinue)
+    if ($running.Count -eq 0) {
+        return
     }
+
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class SoundLevelInstallerInterop {
+    [DllImport("user32.dll", EntryPoint = "FindWindowW", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindow(string className, string windowName);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", SetLastError = true)]
+    public static extern int SendMessageTimeout(
+        IntPtr window, uint message, IntPtr wParam, IntPtr lParam,
+        uint flags, uint timeout, out IntPtr result);
+}
+'@
+
+    Write-Host 'Завершаю SoundLevel перед откатом старого аудиофильтра.'
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $running = @(Get-Process -Name 'SoundLevel' -ErrorAction SilentlyContinue)
+        if ($running.Count -eq 0) {
+            return
+        }
+
+        $window = [SoundLevelInstallerInterop]::FindWindow('SoundLevelWindow', $null)
+        if ($window -eq [IntPtr]::Zero) {
+            throw 'SoundLevel запущен, но его окно не найдено. Выберите «Выход» в меню значка программы в трее и повторите установку.'
+        }
+
+        $messageResult = [IntPtr]::Zero
+        $querySent = [SoundLevelInstallerInterop]::SendMessageTimeout(
+            $window, 0x0011, [IntPtr]::Zero, [IntPtr]1, 0x0002, 3000,
+            [ref]$messageResult)
+        if ($querySent -eq 0 -or $messageResult -eq [IntPtr]::Zero) {
+            throw 'SoundLevel не подтвердил завершение. Выберите «Выход» в меню значка программы в трее и повторите установку.'
+        }
+
+        $messageResult = [IntPtr]::Zero
+        $endSent = [SoundLevelInstallerInterop]::SendMessageTimeout(
+            $window, 0x0016, [IntPtr]1, [IntPtr]1, 0x0002, 15000,
+            [ref]$messageResult)
+        if ($endSent -eq 0) {
+            throw 'Не удалось передать SoundLevel команду завершения. Выберите «Выход» в меню значка программы в трее и повторите установку.'
+        }
+    }
+
+    throw 'SoundLevel не завершился за отведённое время. Выберите «Выход» в меню значка программы в трее и повторите установку.'
+}
+
+try {
+    Stop-SoundLevel
 
     $apoRegistered = Test-LegacyApoRegistered
     if (-not (Test-Path -LiteralPath $backupPath -PathType Leaf)) {

@@ -79,7 +79,7 @@ Section "SoundLevel и Voicemeeter Banana" SEC_MAIN
     DetailPrint "Откат старого APO SoundLevel (если он устанавливался)..."
     ExecWait '"$PowerShellPath" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\SoundLevelPayload\Remove-Legacy-Apo.ps1" -LegacyUninstallerPath "$PLUGINSDIR\SoundLevelPayload\Legacy-Uninstall-SoundLevel.ps1"' $0
     ${If} $0 != 0
-        MessageBox MB_ICONSTOP "Не удалось безопасно отключить старый APO SoundLevel (код $0). Подробности: $TEMP\SoundLevel-legacy-apo-removal.log. Новая версия не установлена."
+        MessageBox MB_ICONSTOP "Не удалось безопасно отключить старую обработку SoundLevel (код $0). Если программа ещё запущена, выберите «Выход» в её меню трея. Подробности: $TEMP\SoundLevel-legacy-apo-removal.log."
         Abort
     ${EndIf}
 
