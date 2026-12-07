@@ -34,6 +34,8 @@ constexpr GUID kIeeeFloatSubtype = {
 constexpr unsigned long kInternalRate = 48000;
 constexpr size_t kDenoiseFrame = 480;
 constexpr size_t kQueueLimitFrames = 12000;
+constexpr float kLimiterCeiling = 0.95f;
+constexpr float kLimiterRelease = 0.08f;
 
 template <typename T>
 class ComPtr {
@@ -213,6 +215,15 @@ void FromStereoFloat(const std::vector<float>& input,
             WriteSample(frameData + format.bytesPerSample, format, right);
         }
     }
+}
+
+float GainFromPercent(int percent) {
+    if (percent <= 0) {
+        return 0.0f;
+    }
+
+    const float decibels = (percent - 100) * 0.2f;
+    return std::pow(10.0f, decibels / 20.0f);
 }
 
 std::wstring HResultText(HRESULT value) {
@@ -497,6 +508,7 @@ struct AudioBridge::Impl {
         std::deque<std::array<float, 2>> outputQueue;
         UINT32 renderBufferFrames = 0;
         renderClient->GetBufferSize(&renderBufferFrames);
+        float limiterGain = 1.0f;
 
         while (running.load()) {
             HANDLE events[] = {stopEvent, captureEvent, renderEvent};
@@ -562,12 +574,28 @@ struct AudioBridge::Impl {
                         }
 
                         std::array<float, kDenoiseFrame * 2> processed{};
-                        const float gain = gainPercent.load() / 100.0f;
+                        const float gain = GainFromPercent(gainPercent.load());
+                        float peak = 0.0f;
+                        for (const auto& samples : channel) {
+                            for (size_t frame = 0; frame < kDenoiseFrame; ++frame) {
+                                peak = std::max(peak,
+                                    std::abs(samples[frame] / 32768.0f * gain));
+                            }
+                        }
+                        const float targetLimiterGain = peak > kLimiterCeiling ?
+                            kLimiterCeiling / peak : 1.0f;
+                        if (targetLimiterGain < limiterGain) {
+                            limiterGain = targetLimiterGain;
+                        } else {
+                            limiterGain += (targetLimiterGain - limiterGain) *
+                                           kLimiterRelease;
+                        }
                         for (size_t frame = 0; frame < kDenoiseFrame; ++frame) {
                             for (size_t ch = 0; ch < 2; ++ch) {
                                 processed[frame * 2 + ch] =
-                                    std::clamp(channel[ch][frame] / 32768.0f * gain,
-                                               -1.0f, 1.0f);
+                                    std::clamp(channel[ch][frame] / 32768.0f *
+                                                   gain * limiterGain,
+                                               -kLimiterCeiling, kLimiterCeiling);
                             }
                         }
                         QueueOutput(processed.data(), kDenoiseFrame, outputResampler,

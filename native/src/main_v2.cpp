@@ -1161,7 +1161,7 @@ LRESULT CALLBACK AboutWindowProcedure(HWND window, UINT message,
     switch (message) {
     case WM_CREATE: {
         HWND description = CreateChild(window, 0, L"STATIC",
-            L"SoundLevel 1.0\n\nОткрытая библиотека SpeexDSP обрабатывает микрофон и звук звонка.\nVoicemeeter Banana от VB-Audio предоставляет виртуальные устройства и распространяется как donationware.",
+            L"SoundLevel 1.0.1\n\nОткрытая библиотека SpeexDSP обрабатывает микрофон и звук звонка.\nVoicemeeter Banana от VB-Audio предоставляет виртуальные устройства и распространяется как donationware.",
             SS_LEFT, 0);
         HWND buttons[] = {
             CreateChild(window, 0, L"BUTTON", L"Поддержать SoundLevel",
@@ -1392,8 +1392,10 @@ void ShowTrayMenu(HWND window) {
 void InitializeAudio() {
     g_voiceMeeterReady = g_voiceMeeter.Connect(&g_voiceMeeterError);
 
-    g_virtualEndpoints.appPlayback = FindEndpoint(eRender, L"Voicemeeter Input");
-    g_virtualEndpoints.micInjection = FindEndpoint(eRender, L"Voicemeeter AUX Input");
+    g_virtualEndpoints.appPlayback = FindEndpointAny(
+        eRender, {L"Voicemeeter Input", L"Voicemeeter In 6"});
+    g_virtualEndpoints.micInjection = FindEndpointAny(
+        eRender, {L"Voicemeeter AUX Input", L"Voicemeeter In 7"});
     g_virtualEndpoints.appMicrophone = FindEndpointAny(
         eCapture, {L"Voicemeeter.out B2", L"Voicemeeter AUX Output",
                    L"Voicemeeter Out B2"});
@@ -1402,7 +1404,7 @@ void InitializeAudio() {
                               !g_virtualEndpoints.appMicrophone.empty();
     if (!g_virtualEndpointsReady) {
         g_voiceMeeterError =
-            L"Виртуальные устройства Voicemeeter не найдены. Перезагрузите Windows после их установки.";
+            L"Не найдены Voicemeeter Input/AUX Input (вывод) или Voicemeeter Out B2 (микрофон). Проверьте драйверы и перезагрузите Windows.";
         if (g_voiceMeeterReady) {
             g_voiceMeeter.Disconnect();
         }
@@ -1419,8 +1421,8 @@ void InitializeAudio() {
     g_microphoneNoiseEnabled = false;
     g_speakerNoiseEnabled = false;
     SetWindowTextW(g_deviceNote,
-        L"В звонке выберите Voicemeeter AUX Output как микрофон и Voicemeeter Input как выход.\n"
-        L"Звук пройдёт через выбранные физические устройства.");
+        L"В звонке: микрофон — Voicemeeter Out B2 (AUX Output).\n"
+        L"Вывод звонка — Voicemeeter Input (воспроизведение; иногда In 6).");
     RestartAudioBridges();
 }
 
@@ -1550,8 +1552,15 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
                 auto* information = reinterpret_cast<NMTTDISPINFOW*>(lParam);
                 const int percent = VolumeFromSlider(
                     microphone ? g_microphoneSlider : g_speakerSlider);
-                std::swprintf(information->szText, std::size(information->szText),
-                              L"%d%%", percent);
+                if (percent == 0) {
+                    std::swprintf(information->szText,
+                                  std::size(information->szText), L"0%% (тишина)");
+                } else {
+                    const float decibels = (percent - 100) * 0.2f;
+                    std::swprintf(information->szText,
+                                  std::size(information->szText),
+                                  L"%d%% (%+.1f дБ)", percent, decibels);
+                }
                 information->lpszText = information->szText;
                 return 0;
             }
